@@ -2164,6 +2164,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var settingsWindow: NSWindow?
     private var displayWatch: AnyCancellable?
     private var dockWatch: AnyCancellable?
+    private var clearWatch: AnyCancellable?
+    private var frontObserver: AXObserver?
+    private var pendingFit: DispatchWorkItem?
 
     func applicationDidFinishLaunching(_ note: Notification) {
         // The bar is no longer draggable (dragging now reorders apps), so drop any old saved position.
@@ -2184,15 +2187,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         settle()
         dockWatch = store.$replaceDock.dropFirst().sink { _ in settle() }
-        // Windows are checked when you switch apps, which is when one usually lands behind the bar.
+        // Windows are checked when you switch apps, and the app in front is watched so a window that is
+        // moved, resized or snapped (by Magnet, for example) is lifted clear of the bar as soon as it settles.
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
-            for delay in [0.3, 1.5] {
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                    guard let self, self.store.keepWindowsClear else { return }
-                    self.fitWindows(all: false)
-                }
-            }
+            self?.watchFrontApp()
+            self?.windowChanged()
         }
+        clearWatch = store.$keepWindowsClear.sink { [weak self] _ in DispatchQueue.main.async { self?.watchFrontApp() } }
         let sweep = Timer.scheduledTimer(withTimeInterval: DockStore.sweep, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.place()
@@ -2250,7 +2251,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func place() {
         for (panel, screen) in placed {
             let size = panel.frame.size
-            let origin = NSPoint(x: screen.visibleFrame.midX - size.width / 2, y: screen.visibleFrame.minY - 14)
+            // With Apple's Dock replaced, macOS can still hold back space for it at the bottom of the main
+            // display (66pt on an ultrawide was seen), so sit on the real screen edge instead.
+            let floor = store.replaceDock ? screen.frame.minY : screen.visibleFrame.minY
+            let origin = NSPoint(x: screen.frame.midX - size.width / 2, y: floor - 14)
             if origin != panel.frame.origin { panel.setFrameOrigin(origin) }
         }
         refit()
@@ -2271,6 +2275,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowDidResize(_ notification: Notification) {
         if let w = notification.object as? NSWindow, panels.contains(where: { $0 === w }) { place() }
+    }
+
+    /// Listens to the app in front for windows moving, resizing, opening or changing focus. Only one app is
+    /// watched at a time, and nothing is watched when "keep windows above the dock" is off.
+    func watchFrontApp() {
+        if let old = frontObserver {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(old), .defaultMode)
+            frontObserver = nil
+        }
+        guard store.keepWindowsClear, AXIsProcessTrusted(),
+              let app = NSWorkspace.shared.frontmostApplication,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+        let callback: AXObserverCallback = { _, _, _, refcon in
+            guard let refcon else { return }
+            Unmanaged<AppDelegate>.fromOpaque(refcon).takeUnretainedValue().windowChanged()
+        }
+        var observer: AXObserver?
+        guard AXObserverCreate(app.processIdentifier, callback, &observer) == .success, let observer else { return }
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        for name in [kAXWindowMovedNotification, kAXWindowResizedNotification, kAXWindowCreatedNotification, kAXFocusedWindowChangedNotification] {
+            AXObserverAddNotification(observer, element, name as CFString, me)
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        frontObserver = observer
+    }
+
+    /// Waits until the window stops changing (a drag or a snap animation sends many updates), then fits it once.
+    func windowChanged() {
+        guard store.keepWindowsClear else { return }
+        pendingFit?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.fitWindows(all: false) }
+        pendingFit = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
 
     @objc func fitAllWindows() {
