@@ -808,7 +808,19 @@ final class DockStore: ObservableObject {
     }
 
     func quit(_ path: String) {
-        NSWorkspace.shared.runningApplications.first { $0.bundleURL?.path == path }?.terminate()
+        guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleURL?.path == path }) else {
+            NSLog("WidgetDock quit: no running app at %@", path)
+            return
+        }
+        // Wait for the menu to close before asking, so the request is not sent while the menu is still tracking.
+        DispatchQueue.main.async {
+            let sent = app.terminate()
+            NSLog("WidgetDock quit %@: request sent %@", path, sent ? "yes" : "no")
+            // An app with unsaved work asks first, but in the background nobody sees the question. Bring it forward.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                if !app.isTerminated { app.activate() }
+            }
+        }
     }
 
     func newFolder(with path: String) {
@@ -2156,6 +2168,15 @@ enum SelfTest {
 
 final class DockPanel: NSPanel {
     override var canBecomeKey: Bool { true }
+
+    // When the bar is not the key window, AppKit spends the first click making it key and SwiftUI never sees it,
+    // so every tile needed two clicks. Make the bar key first, then let the click through as normal.
+    override func sendEvent(_ event: NSEvent) {
+        if !isKeyWindow, [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type) {
+            makeKey()
+        }
+        super.sendEvent(event)
+    }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
