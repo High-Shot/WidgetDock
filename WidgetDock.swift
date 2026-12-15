@@ -738,7 +738,7 @@ final class DockStore: ObservableObject {
     /// Clicking the app you're already in hides it; otherwise it opens or comes to the front.
     // MARK: Browser profiles (Chrome and its relatives list them in a "Local State" file)
 
-    private static let browserFolders: [String: String] = [
+    static let browserFolders: [String: String] = [
         "com.google.Chrome": "Google/Chrome",
         "com.google.Chrome.beta": "Google/Chrome Beta",
         "com.google.Chrome.canary": "Google/Chrome Canary",
@@ -772,6 +772,14 @@ final class DockStore: ObservableObject {
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.arguments = ["--profile-directory=\(profile.dir)"]
         // A second launch hands the request to the browser that is already open, which shows that profile's window.
+        cfg.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: cfg)
+    }
+
+    /// Asks a running Chromium browser for a new window; the second launch hands the request to the open browser.
+    func openBrowser(_ path: String, _ args: [String]) {
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.arguments = args
         cfg.createsNewApplicationInstance = true
         NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: cfg)
     }
@@ -2134,26 +2142,19 @@ enum SelfTest {
         store.pomoToggle(); store.pomoToggle()
         check(store.pomoEnd == nil && store.pomoLeft <= DockStore.focusLength && store.pomoLeft > DockStore.focusLength - 5, "pausing keeps the time left")
 
-        // Right-click menu, from a sample of what Apple's Dock reports
-        typealias E = SystemDockMenu.Entry
-        let sample = [E(title: "Report.pdf", enabled: true, mark: "✓", children: []),
-                      E(title: "", enabled: false, mark: "", children: []),
-                      E(title: "Options", enabled: true, mark: "", children: [
-                        E(title: "Keep in Dock", enabled: true, mark: "✓", children: []),
-                        E(title: "Show in Finder", enabled: true, mark: "", children: [])]),
-                      E(title: "Hide", enabled: true, mark: "", children: []),
-                      E(title: "Hide Others", enabled: true, mark: "", children: []),
-                      E(title: "Quit", enabled: true, mark: "", children: []),
-                      E(title: "Force Quit", enabled: true, mark: "", children: [])]
-        let m = AppMenu.build(path: "/x/B.app", pinned: true, folder: nil, store: store, system: sample)
-        check(m.items.map(\.title) == ["Report.pdf", "", "Options", "Hide", "Hide Others", "Quit", "Force Quit"], "the menu keeps the Dock's order")
-        check(m.items[0].state == .on, "the current window is checked")
+        // Right-click menu
+        let wins = [AppWindow(title: "Report.pdf", minimized: false, main: true, element: nil),
+                    AppWindow(title: "Draft", minimized: true, main: false, element: nil)]
+        let m = AppMenu.build(path: "/x/B.app", pinned: true, folder: nil, store: store, app: .current, windows: wins)
+        check(m.items.map(\.title) == ["Report.pdf", "Draft", "", "Options", "", "Show All Windows", "Hide", "Hide Others", "Quit", "Force Quit"],
+              "the menu follows Apple's Dock layout")
+        check(m.items[0].state == .on && m.items[1].state == .mixed, "the front window is checked and a minimized one is marked")
         check(m.item(withTitle: "Force Quit")?.isAlternate == true && m.item(withTitle: "Hide Others")?.isAlternate == true,
               "Option turns Quit into Force Quit and Hide into Hide Others")
         let opts = m.item(withTitle: "Options")?.submenu?.items.map(\.title) ?? []
-        check(opts == ["Keep in Dock", "Move to Folder", "Show in Finder"], "Options uses this dock's Keep in Dock and adds folders")
-        let bare = AppMenu.build(path: "/x/Gone.app", pinned: true, folder: nil, store: store, system: nil)
-        check(bare.items.map(\.title) == ["Options", "", "Open"], "an app not in the system Dock still gets Options and Open")
+        check(opts == ["Keep in Dock", "Move to Folder", "Open at Login", "Show in Finder"], "Options uses this dock's Keep in Dock and adds folders")
+        let closed = AppMenu.build(path: "/x/Gone.app", pinned: true, folder: nil, store: store, app: nil, windows: [])
+        check(closed.items.map(\.title) == ["Options", "", "Open"], "an app that is not running gets Options and Open")
 
         UserDefaults.standard.removePersistentDomain(forName: "local.widgetdock.demo")
         // Not a check: sensors differ by Mac, and test machines in the cloud have none.
@@ -2188,84 +2189,86 @@ struct RightClickCatcher: NSViewRepresentable {
     }
 }
 
-/// Apple's own Dock menu for an app (window list, app items such as Chrome profiles, Options, Hide, Quit),
-/// read through Accessibility from the hidden system Dock so the right-click menu matches it.
-enum SystemDockMenu {
-    struct Entry {
-        var title: String
-        var enabled: Bool
-        var mark: String
-        var children: [Entry]
-        var isSeparator: Bool { title.isEmpty && children.isEmpty }
-    }
+/// One of an app's windows, for the list at the top of the menu.
+struct AppWindow {
+    var title: String
+    var minimized: Bool
+    var main: Bool
+    var element: AXUIElement?
+}
 
+/// Window list, Show All Windows and Open at Login, done directly so nothing from Apple's hidden Dock flashes on screen.
+enum AppActions {
     private static func attr(_ e: AXUIElement, _ a: String) -> AnyObject? {
         var v: AnyObject?
         return AXUIElementCopyAttributeValue(e, a as CFString, &v) == .success ? v : nil
     }
-    private static func children(_ e: AXUIElement) -> [AXUIElement] { attr(e, kAXChildrenAttribute) as? [AXUIElement] ?? [] }
-    private static func role(_ e: AXUIElement) -> String { attr(e, kAXRoleAttribute) as? String ?? "" }
-    private static func items(_ menu: AXUIElement) -> [AXUIElement] { children(menu).filter { role($0) == kAXMenuItemRole } }
-    private static func submenu(_ e: AXUIElement) -> AXUIElement? { children(e).first { role($0) == kAXMenuRole } }
 
-    /// The system Dock's tile for the app at this path, if it has one (every running app does).
-    static func dockItem(for path: String) -> AXUIElement? {
-        guard AXIsProcessTrusted(),
-              let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else { return nil }
-        let want = URL(fileURLWithPath: path).standardizedFileURL.path
-        for list in children(AXUIElementCreateApplication(dock.processIdentifier)) {
-            for item in children(list) {
-                if let url = attr(item, kAXURLAttribute) as? URL, url.standardizedFileURL.path == want { return item }
-            }
+    static func windows(of app: NSRunningApplication) -> [AppWindow] {
+        guard AXIsProcessTrusted() else { return [] }
+        let ax = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(ax, 0.25)  // a hung app must not hold up the menu
+        let main = attr(ax, kAXMainWindowAttribute).map { $0 as! AXUIElement }
+        let list = attr(ax, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        return list.compactMap { w in
+            guard (attr(w, kAXSubroleAttribute) as? String) == kAXStandardWindowSubrole,
+                  let title = attr(w, kAXTitleAttribute) as? String, !title.isEmpty else { return nil }
+            return AppWindow(title: title, minimized: attr(w, kAXMinimizedAttribute) as? Bool ?? false,
+                             main: main.map { CFEqual($0, w) } ?? false, element: w)
         }
-        return nil
+        .sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
     }
 
-    /// Opens the Dock's menu for a tile and waits briefly for it to exist.
-    private static func open(_ item: AXUIElement) -> AXUIElement? {
-        guard AXUIElementPerformAction(item, "AXShowMenu" as CFString) == .success else { return nil }
-        for _ in 0..<60 {
-            if let m = submenu(item), !items(m).isEmpty { return m }
-            usleep(5_000)
-        }
-        return nil
+    static func raise(_ w: AppWindow, of app: NSRunningApplication) {
+        app.activate()
+        guard let e = w.element else { return }
+        if w.minimized { AXUIElementSetAttributeValue(e, kAXMinimizedAttribute as CFString, kCFBooleanFalse) }
+        AXUIElementPerformAction(e, kAXRaiseAction as CFString)
+        AXUIElementSetAttributeValue(e, kAXMainAttribute as CFString, kCFBooleanTrue)
     }
 
-    private static func close(_ menu: AXUIElement) { AXUIElementPerformAction(menu, kAXCancelAction as CFString) }
+    /// The same view as Apple's "Show All Windows": every window of the app, spread out.
+    static func showAllWindows(of app: NSRunningApplication) {
+        app.activate()
+        typealias Send = @convention(c) (CFString, Int32) -> Void
+        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CoreDockSendNotification") else { return }
+        let send = unsafeBitCast(sym, to: Send.self)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { send("com.apple.expose.front.awake" as CFString, 0) }
+    }
 
-    private static func read(_ menu: AXUIElement) -> [Entry] {
-        items(menu).map { c in
-            Entry(title: attr(c, kAXTitleAttribute) as? String ?? "",
-                  enabled: attr(c, kAXEnabledAttribute) as? Bool ?? true,
-                  mark: attr(c, kAXMenuItemMarkCharAttribute) as? String ?? "",
-                  children: submenu(c).map(read) ?? [])
+    static func hideOthers(than app: NSRunningApplication) {
+        app.activate()
+        for other in NSWorkspace.shared.runningApplications
+        where other.activationPolicy == .regular && other != app && other != NSRunningApplication.current {
+            other.hide()
         }
     }
 
-    /// Reads the menu the Dock would show, then closes it right away.
-    static func entries(for path: String) -> [Entry]? {
-        guard let item = dockItem(for: path), let menu = open(item) else { return nil }
-        let result = read(menu)
-        close(menu)
-        return result.isEmpty ? nil : result
+    /// Login items go through System Events, which macOS asks you to allow the first time.
+    private static func systemEvents(_ script: String, _ args: [String]) -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", script] + args
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return nil }
+        let deadline = Date().addingTimeInterval(1.5)
+        while p.isRunning && Date() < deadline { usleep(20_000) }
+        if p.isRunning { p.terminate(); return nil }
+        return String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)
     }
 
-    /// Chooses an entry in the Dock's menu. `route` is the index at each level; titles guard against a changed menu.
-    @discardableResult
-    static func press(path: String, route: [(Int, String)]) -> Bool {
-        guard let item = dockItem(for: path), let menu = open(item) else { return false }
-        var level = menu
-        for (n, step) in route.enumerated() {
-            let list = items(level)
-            guard step.0 < list.count, (attr(list[step.0], kAXTitleAttribute) as? String) == step.1 else { break }
-            if n == route.count - 1 {
-                return AXUIElementPerformAction(list[step.0], kAXPressAction as CFString) == .success
-            }
-            guard let next = submenu(list[step.0]) else { break }
-            level = next
-        }
-        close(menu)
-        return false
+    static func opensAtLogin(_ path: String) -> Bool {
+        guard let out = systemEvents("tell application \"System Events\" to get the path of every login item", []) else { return false }
+        return out.components(separatedBy: ", ").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.contains(path)
+    }
+
+    static func setOpensAtLogin(_ path: String, _ on: Bool) {
+        let script = on
+            ? "on run argv\ntell application \"System Events\" to make login item at end with properties {path:(item 1 of argv), hidden:false}\nend run"
+            : "on run argv\ntell application \"System Events\" to delete (every login item whose path is (item 1 of argv))\nend run"
+        _ = systemEvents(script, [path])
     }
 }
 
@@ -2282,113 +2285,112 @@ final class ClosureMenuItem: NSMenuItem {
     @objc private func fire() { run() }
 }
 
+/// Checks "Open at Login" only when the Options submenu opens, so the System Events question never comes up unasked.
+final class LoginItemWatcher: NSObject, NSMenuDelegate {
+    let path: String
+    weak var item: NSMenuItem?
+    init(path: String) { self.path = path }
+    func menuWillOpen(_ menu: NSMenu) { item?.state = AppActions.opensAtLogin(path) ? .on : .off }
+}
+
 /// The right-click menu for an app tile, laid out like Apple's Dock.
 enum AppMenu {
+    private static var watcher: LoginItemWatcher?
+
     static func show(path: String, pinned: Bool, folder: UUID?, store: DockStore, event: NSEvent, view: NSView) {
-        let menu = build(path: path, pinned: pinned, folder: folder, store: store, system: SystemDockMenu.entries(for: path))
+        let app = NSWorkspace.shared.runningApplications.first { $0.bundleURL?.path == path }
+        let menu = build(path: path, pinned: pinned, folder: folder, store: store, app: app,
+                         windows: app.map(AppActions.windows) ?? [])
         NSMenu.popUpContextMenu(menu, with: event, for: view)
     }
 
-    /// Our own pinning and folder items. "Keep in Dock" means this dock, not the hidden system one.
-    private static func ownOptions(path: String, pinned: Bool, folder: UUID?, store: DockStore) -> [NSMenuItem] {
-        var out: [NSMenuItem] = []
-        if let folder {
-            out.append(ClosureMenuItem("Move Out of Folder") { store.moveOut(path, of: folder) })
-        } else {
-            let keep = ClosureMenuItem("Keep in Dock") { pinned ? store.removeApp(path) : store.addApp(path) }
-            keep.state = pinned ? .on : .off
-            out.append(keep)
-            if pinned {
-                let sub = NSMenu()
-                sub.autoenablesItems = false
-                for f in store.folders { sub.addItem(ClosureMenuItem(f.name) { store.move(path, to: f.id) }) }
-                if !store.folders.isEmpty { sub.addItem(.separator()) }
-                sub.addItem(ClosureMenuItem("New Folder…") { store.newFolder(with: path) })
-                let move = NSMenuItem(title: "Move to Folder", action: nil, keyEquivalent: "")
-                move.submenu = sub
-                out.append(move)
-            }
-        }
-        return out
+    private static func item(_ title: String, enabled: Bool = true, _ run: @escaping () -> Void) -> NSMenuItem {
+        ClosureMenuItem(title, enabled: enabled, run)
     }
 
-    private static func profileItems(path: String, store: DockStore) -> [NSMenuItem] {
-        let profiles = store.browserProfiles(path)
-        guard profiles.count > 1 else { return [] }
-        let header = NSMenuItem(title: "Profiles", action: nil, keyEquivalent: "")
-        header.isEnabled = false
-        return [header] + profiles.map { p in ClosureMenuItem(p.name) { store.openProfile(path, p) } } + [.separator()]
+    private static func alternate(_ title: String, _ run: @escaping () -> Void) -> NSMenuItem {
+        let i = item(title, run)
+        i.keyEquivalentModifierMask = .option
+        i.isAlternate = true
+        return i
     }
 
-    static func build(path: String, pinned: Bool, folder: UUID?, store: DockStore, system: [SystemDockMenu.Entry]?) -> NSMenu {
+    private static func submenu(_ title: String, _ items: [NSMenuItem]) -> NSMenuItem {
+        let sub = NSMenu()
+        sub.autoenablesItems = false
+        items.forEach(sub.addItem)
+        let i = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        i.submenu = sub
+        return i
+    }
+
+    static func build(path: String, pinned: Bool, folder: UUID?, store: DockStore,
+                      app: NSRunningApplication?, windows: [AppWindow]) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        guard let system else {
-            // Not in the system Dock (pinned here only, not running): the same layout, from our own pieces.
-            profileItems(path: path, store: store).forEach(menu.addItem)
-            let options = NSMenu()
-            options.autoenablesItems = false
-            ownOptions(path: path, pinned: pinned, folder: folder, store: store).forEach(options.addItem)
-            options.addItem(ClosureMenuItem("Show in Finder") {
-                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
-            })
-            let o = NSMenuItem(title: "Options", action: nil, keyEquivalent: "")
-            o.submenu = options
-            menu.addItem(o)
-            menu.addItem(.separator())
-            if store.running.contains(path) {
-                menu.addItem(ClosureMenuItem("Quit") { store.quit(path) })
-            } else {
-                menu.addItem(ClosureMenuItem("Open") { store.launch(path) })
-            }
-            return menu
-        }
-        // Apple shows profiles only while the browser runs; keep ours when it does not.
-        if !system.contains(where: { $0.title == "Profiles" }) { profileItems(path: path, store: store).forEach(menu.addItem) }
-        fill(menu, system, route: [], path: path, pinned: pinned, folder: folder, store: store)
-        return menu
-    }
 
-    private static func fill(_ menu: NSMenu, _ entries: [SystemDockMenu.Entry], route: [(Int, String)],
-                             path: String, pinned: Bool, folder: UUID?, store: DockStore) {
-        let inOptions = route.count == 1 && route[0].1 == "Options"
-        var previous: String?
-        for (i, e) in entries.enumerated() {
-            defer { previous = e.title }
-            if e.isSeparator { menu.addItem(.separator()); continue }
-            if inOptions && (e.title == "Keep in Dock" || e.title == "Remove from Dock") {
-                ownOptions(path: path, pinned: pinned, folder: folder, store: store).forEach(menu.addItem)
-                continue
-            }
-            let here = route + [(i, e.title)]
-            let item: NSMenuItem
-            if !e.children.isEmpty {
-                item = NSMenuItem(title: e.title, action: nil, keyEquivalent: "")
-                let sub = NSMenu()
-                sub.autoenablesItems = false
-                fill(sub, e.children, route: here, path: path, pinned: pinned, folder: folder, store: store)
-                item.submenu = sub
-            } else if route.isEmpty && e.title == "Quit" {
-                // Our quit also brings forward an app that asks to save first.
-                item = ClosureMenuItem("Quit", enabled: e.enabled) { store.quit(path) }
-            } else {
-                item = ClosureMenuItem(e.title, enabled: e.enabled) {
-                    if !SystemDockMenu.press(path: path, route: here) { NSLog("WidgetDock: Dock menu item %@ not found", e.title) }
-                }
-            }
-            item.isEnabled = e.enabled
-            switch e.mark {
-            case "": break
-            case "✓", "✔": item.state = .on
-            default: item.state = .mixed  // the diamond Apple uses for a minimized window
-            }
-            // Like Apple's Dock, holding Option turns Quit into Force Quit and Hide into Hide Others.
-            if (e.title == "Force Quit" && previous == "Quit") || (e.title == "Hide Others" && previous == "Hide") {
-                item.keyEquivalentModifierMask = .option
-                item.isAlternate = true
-            }
-            menu.addItem(item)
+        // The app's windows, with the front one checked and minimized ones marked.
+        for w in windows {
+            let i = item(w.title) { if let app { AppActions.raise(w, of: app) } }
+            i.state = w.main ? .on : (w.minimized ? .mixed : .off)
+            menu.addItem(i)
         }
+        if !windows.isEmpty { menu.addItem(.separator()) }
+
+        // Browser items: profiles, and new windows (Chrome, Edge, Brave, Vivaldi).
+        if let id = Bundle(path: path)?.bundleIdentifier, DockStore.browserFolders[id] != nil {
+            let profiles = store.browserProfiles(path)
+            if profiles.count > 1 {
+                let header = NSMenuItem(title: "Profiles", action: nil, keyEquivalent: "")
+                header.isEnabled = false
+                menu.addItem(header)
+                profiles.forEach { p in menu.addItem(item(p.name) { store.openProfile(path, p) }) }
+                menu.addItem(.separator())
+            }
+            let isEdge = id == "com.microsoft.edgemac"
+            menu.addItem(item("New Window") { store.openBrowser(path, ["--new-window"]) })
+            menu.addItem(item(isEdge ? "New InPrivate Window" : "New Incognito Window") {
+                store.openBrowser(path, [isEdge ? "--inprivate" : "--incognito"])
+            })
+            menu.addItem(.separator())
+        }
+
+        // Options. "Keep in Dock" means this dock, not the hidden system one.
+        var options: [NSMenuItem] = []
+        if let folder {
+            options.append(item("Move Out of Folder") { store.moveOut(path, of: folder) })
+        } else {
+            let keep = item("Keep in Dock") { pinned ? store.removeApp(path) : store.addApp(path) }
+            keep.state = pinned ? .on : .off
+            options.append(keep)
+            if pinned {
+                var moves = store.folders.map { f in item(f.name) { store.move(path, to: f.id) } }
+                if !moves.isEmpty { moves.append(.separator()) }
+                moves.append(item("New Folder…") { store.newFolder(with: path) })
+                options.append(submenu("Move to Folder", moves))
+            }
+        }
+        let login = item("Open at Login") { AppActions.setOpensAtLogin(path, !AppActions.opensAtLogin(path)) }
+        options.append(login)
+        options.append(item("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) })
+        let o = submenu("Options", options)
+        let w = LoginItemWatcher(path: path)
+        w.item = login
+        o.submenu?.delegate = w
+        watcher = w
+        menu.addItem(o)
+        menu.addItem(.separator())
+
+        if let app {
+            menu.addItem(item("Show All Windows", enabled: !windows.isEmpty) { AppActions.showAllWindows(of: app) })
+            menu.addItem(item(app.isHidden ? "Show" : "Hide") { app.isHidden ? app.unhide() : app.hide() })
+            menu.addItem(alternate("Hide Others") { AppActions.hideOthers(than: app) })
+            menu.addItem(item("Quit") { store.quit(path) })
+            menu.addItem(alternate("Force Quit") { app.forceTerminate() })
+        } else {
+            menu.addItem(item("Open") { store.launch(path) })
+        }
+        return menu
     }
 }
 
