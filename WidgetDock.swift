@@ -808,6 +808,7 @@ final class DockStore: ObservableObject {
 
     func removeApp(_ path: String) {
         items.removeAll { $0 == .app(path) }
+        for f in folders where f.apps.contains(path) { updateFolder(f.id) { $0.apps.removeAll { $0 == path } } }
         refreshRunning()
     }
 
@@ -2146,7 +2147,7 @@ enum SelfTest {
         let wins = [AppWindow(title: "Report.pdf", minimized: false, main: true, element: nil),
                     AppWindow(title: "Draft", minimized: true, main: false, element: nil)]
         let m = AppMenu.build(path: "/x/B.app", pinned: true, folder: nil, store: store, app: .current, windows: wins)
-        check(m.items.map(\.title) == ["Report.pdf", "Draft", "", "Options", "", "Show All Windows", "Hide", "Hide Others", "Quit", "Force Quit"],
+        check(m.items.map(\.title) == ["Report.pdf", "Draft", "", "Options", "Remove from Dock", "", "Show All Windows", "Hide", "Hide Others", "Quit", "Force Quit"],
               "the menu follows Apple's Dock layout")
         check(m.items[0].state == .on && m.items[1].state == .mixed, "the front window is checked and a minimized one is marked")
         check(m.item(withTitle: "Force Quit")?.isAlternate == true && m.item(withTitle: "Hide Others")?.isAlternate == true,
@@ -2154,7 +2155,19 @@ enum SelfTest {
         let opts = m.item(withTitle: "Options")?.submenu?.items.map(\.title) ?? []
         check(opts == ["Keep in Dock", "Move to Folder", "Open at Login", "Show in Finder"], "Options uses this dock's Keep in Dock and adds folders")
         let closed = AppMenu.build(path: "/x/Gone.app", pinned: true, folder: nil, store: store, app: nil, windows: [])
-        check(closed.items.map(\.title) == ["Options", "", "Open"], "an app that is not running gets Options and Open")
+        check(closed.items.map(\.title) == ["Options", "Remove from Dock", "", "Open"], "an app that is not running gets Options, Remove and Open")
+        func choose(_ menu: NSMenu, _ title: String) {
+            if let i = menu.item(withTitle: title), let action = i.action { _ = (i.target as? NSObject)?.perform(action) }
+        }
+        store.addApp("/x/Gone.app")
+        choose(closed, "Remove from Dock")
+        check(!store.pinnedPaths.contains("/x/Gone.app"), "Remove from Dock takes the app off the bar")
+        store.items.append(.folder(AppFolder(name: "T", apps: ["/x/In.app", "/x/Stay.app"])))
+        let inside = AppMenu.build(path: "/x/In.app", pinned: true, folder: store.folders.last?.id, store: store, app: nil, windows: [])
+        choose(inside, "Remove from Dock")
+        check(!store.pinnedPaths.contains("/x/In.app") && store.pinnedPaths.contains("/x/Stay.app"), "and out of a folder, leaving the others")
+        let loose = AppMenu.build(path: "/x/Run.app", pinned: false, folder: nil, store: store, app: .current, windows: [])
+        check(loose.item(withTitle: "Remove from Dock") == nil, "an app that is only running has nothing to remove")
 
         UserDefaults.standard.removePersistentDomain(forName: "local.widgetdock.demo")
         // Not a check: sensors differ by Mac, and test machines in the cloud have none.
@@ -2379,6 +2392,8 @@ enum AppMenu {
         o.submenu?.delegate = w
         watcher = w
         menu.addItem(o)
+        // In plain sight, not only as the checkmark in Options. An open app stays on the bar until it quits.
+        if pinned { menu.addItem(item("Remove from Dock") { store.removeApp(path) }) }
         menu.addItem(.separator())
 
         if let app {
